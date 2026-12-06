@@ -14,7 +14,7 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 SEASONS = {"spring": "Весна", "summer": "Лето", "fall": "Осень", "winter": "Зима"}
 ARCHIVE = Path(os.environ["LOCALAPPDATA"]) / "SaveTimeMachine" / "Archive"
@@ -129,7 +129,35 @@ def versions_at(archive: Path) -> list[tuple[Path, dict]]:
     return sorted(entries, key=lambda entry: entry[1]["created"], reverse=True)
 
 
-def snapshot(profile: Profile, source: Path, expected: dict, reason: str) -> Path:
+def save_version_metadata(version: Path, metadata: dict) -> None:
+    target = version / "version.json"
+    temporary = version / ".version.tmp"
+    temporary.write_text(json.dumps(metadata, ensure_ascii=False), encoding="utf-8")
+    temporary.replace(target)
+
+
+def farm_stats(version: Path, farm: str) -> tuple[int | None, int | None]:
+    root = ET.parse(version / "files" / farm).getroot()
+
+    def number(field: str) -> int | None:
+        try:
+            return int(root.findtext(field, ""))
+        except ValueError:
+            return None
+
+    return number("player/money"), number("player/millisecondsPlayed")
+
+
+def format_gold(amount: int) -> str:
+    return f"{amount:,}".replace(",", " ") + " з."
+
+
+def format_playtime(milliseconds: int) -> str:
+    hours, minutes = divmod(milliseconds // 60_000, 60)
+    return f"{hours} ч {minutes:02d} мин"
+
+
+def snapshot(profile: Profile, source: Path, expected: dict, reason: str, label: str = "") -> Path:
     archive = archive_for(profile, source)
     archive.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".copy-", dir=archive, ignore_cleanup_errors=True) as temp:
@@ -144,8 +172,8 @@ def snapshot(profile: Profile, source: Path, expected: dict, reason: str) -> Pat
         day = profile.folder_label(data, source.name)
         timestamp = now.strftime("%Y-%m-%d_%H-%M-%S-%f")
         version = archive / (f"{day} [{timestamp}]" if day else timestamp)
-        metadata = {"created": now.isoformat(), "day": day, "sha256": copied, "reason": reason}
-        (staging / "version.json").write_text(json.dumps(metadata, ensure_ascii=False), encoding="utf-8")
+        metadata = {"created": now.isoformat(), "day": day, "sha256": copied, "reason": reason, "label": label}
+        save_version_metadata(staging, metadata)
         staging.rename(version)
     return version
 
@@ -232,7 +260,7 @@ class App:
         self.source: Path | None = None
         self.observed: dict | None = None
         self.archived: dict | None = None
-        self.versions: list[tuple[Path, dict]] = []
+        self.versions: dict[str, tuple[Path, dict]] = {}
         self.game = tk.StringVar(value=PROFILES[0].title)
         self.selection = tk.StringVar()
         self.status = tk.StringVar()
@@ -260,9 +288,10 @@ class App:
         ttk.Checkbutton(content, text="Автокопии, пока открыто приложение", variable=self.auto).pack(anchor="w", pady=12)
         table = ttk.Frame(content)
         table.pack(fill="both", expand=True)
-        self.tree = ttk.Treeview(table, columns=("day", "created", "reason"), show="headings", selectmode="browse")
+        self.tree = ttk.Treeview(table, columns=("label", "day", "created", "reason"), show="headings", selectmode="extended")
         for key, title, width in (
-            ("day", "Игровой день", 230), ("created", "Дата и время копии", 180), ("reason", "Как создана", 160),
+            ("label", "Метка", 185), ("day", "Игровой день", 190),
+            ("created", "Дата и время копии", 155), ("reason", "Как создана", 115),
         ):
             self.tree.heading(key, text=title)
             self.tree.column(key, width=width)
@@ -274,12 +303,22 @@ class App:
 
         actions = ttk.Frame(content)
         actions.pack(fill="x", pady=12)
-        self.copy_button = ttk.Button(actions, text="Сделать копию", command=self.manual)
+        self.copy_button = ttk.Button(actions, text="Сделать копию…", command=self.manual)
         self.copy_button.pack(side="left")
         self.restore_button = ttk.Button(actions, text="Восстановить версию", command=self.rollback)
         self.restore_button.pack(side="left", padx=8)
         self.open_button = ttk.Button(actions, text="Открыть архив", command=self.open_archive)
         self.open_button.pack(side="right")
+        history_actions = ttk.Frame(content)
+        history_actions.pack(fill="x", pady=(0, 12))
+        self.label_button = ttk.Button(history_actions, text="Изменить метку…", command=self.edit_label)
+        self.label_button.pack(side="left")
+        self.pin_button = ttk.Button(history_actions, text="Закрепить", command=self.toggle_pin)
+        self.pin_button.pack(side="left", padx=8)
+        self.compare_button = ttk.Button(history_actions, text="Сравнить две копии", command=self.compare)
+        self.compare_button.pack(side="left")
+        self.compare_hint = ttk.Label(history_actions, text="Выбери две строки через Ctrl")
+        self.compare_hint.pack(side="left", padx=8)
         ttk.Label(content, textvariable=self.status, wraplength=670).pack(anchor="w")
         self.scan()
         window.after(1500, self.poll)
@@ -317,26 +356,43 @@ class App:
     def select(self, _event=None) -> None:
         self.source = self.sources.get(self.selection.get())
         self.observed = self.archived = None
+        self.tree.selection_remove(*self.tree.selection())
         self.refresh()
         self.status.set("Слежу за выбранной папкой." if self.source else "Сейвы не найдены. Укажи папку вручную или сохранись в игре.")
 
     def refresh(self) -> None:
-        columns = ("day", "created", "reason") if self.profile.base == SDV_BASE else ("created", "reason")
+        is_farm = self.profile.base == SDV_BASE
+        columns = ("label", "day", "created", "reason") if is_farm else ("label", "created", "reason")
         self.tree.configure(displaycolumns=columns)
+        if is_farm:
+            self.compare_button.pack(side="left")
+            self.compare_hint.pack(side="left", padx=8)
+        else:
+            self.compare_button.pack_forget()
+            self.compare_hint.pack_forget()
         selected = self.tree.selection()
         self.tree.delete(*self.tree.get_children())
-        self.versions = versions_at(archive_for(self.profile, self.source)) if self.source else []
-        for index, (_, metadata) in enumerate(self.versions):
+        entries = versions_at(archive_for(self.profile, self.source)) if self.source else []
+        self.versions = {path.name: (path, metadata) for path, metadata in entries}
+        for path, metadata in sorted(entries, key=lambda entry: bool(entry[1].get("pinned")), reverse=True):
             created = datetime.fromisoformat(metadata["created"]).astimezone().strftime("%d.%m.%Y %H:%M:%S")
-            self.tree.insert("", "end", iid=str(index), values=(metadata["day"], created, metadata["reason"]))
-        if selected and self.tree.exists(selected[0]):
-            self.tree.selection_set(selected[0])
+            label = metadata.get("label") or "—"
+            if metadata.get("pinned"):
+                label = f"★ {label}"
+            self.tree.insert("", "end", iid=path.name, values=(label, metadata["day"], created, metadata["reason"]))
+        self.tree.selection_set(*(item for item in selected if item in self.versions))
         self.update_buttons()
 
     def update_buttons(self) -> None:
+        selected = self.tree.selection()
+        single = len(selected) == 1 and selected[0] in self.versions
         self.copy_button.configure(state="normal" if self.source else "disabled")
         self.open_button.configure(state="normal" if self.source else "disabled")
-        self.restore_button.configure(state="normal" if self.source and self.tree.selection() else "disabled")
+        for button in (self.restore_button, self.label_button, self.pin_button):
+            button.configure(state="normal" if single else "disabled")
+        pinned = single and self.versions[selected[0]][1].get("pinned")
+        self.pin_button.configure(text="Открепить" if pinned else "Закрепить")
+        self.compare_button.configure(state="normal" if len(selected) == 2 and self.profile.base == SDV_BASE else "disabled")
 
     def poll(self) -> None:
         try:
@@ -351,34 +407,96 @@ class App:
         finally:
             self.window.after(1500, self.poll)
 
-    def create_copy(self, current: dict, reason: str) -> None:
+    def create_copy(self, current: dict, reason: str, label: str = "") -> None:
         assert self.source is not None
         if not self.profile.valid(self.source):
             raise ValueError("Не хватает файлов сохранения.")
         current_hash = fingerprint(self.source, current)
         if files_at(self.source) != current:
             raise OSError("Сейв меняется, попробуй через несколько секунд.")
-        if self.versions and current_hash == self.versions[0][1]["sha256"]:
-            self.status.set("Текущая версия уже есть в архиве.")
+        latest = next(iter(self.versions.values()), None)
+        if latest and current_hash == latest[1]["sha256"]:
+            if label:
+                path, metadata = latest
+                save_version_metadata(path, {**metadata, "label": label})
+                self.refresh()
+                self.tree.selection_set(path.name)
+            self.status.set("Метка сохранена." if label else "Текущая версия уже есть в архиве.")
         else:
-            version = snapshot(self.profile, self.source, current, reason)
+            version = snapshot(self.profile, self.source, current, reason, label)
             self.refresh()
-            self.tree.selection_set("0")
+            if reason == "Вручную" or not self.tree.selection():
+                self.tree.selection_set(version.name)
             self.status.set(f"Копия готова · {version.name}")
         self.archived = self.observed = current
 
     def manual(self) -> None:
         try:
             if self.source:
-                self.create_copy(files_at(self.source), "Вручную")
+                label = simpledialog.askstring("Сделать копию", "Метка (можно оставить пустой)", parent=self.window)
+                if label is not None:
+                    self.create_copy(files_at(self.source), "Вручную", label.strip())
         except (OSError, ValueError, ET.ParseError) as error:
             messagebox.showerror("Ошибка копирования", str(error))
 
+    def edit_label(self) -> None:
+        selected = self.tree.selection()
+        if len(selected) != 1:
+            return
+        version, metadata = self.versions[selected[0]]
+        label = simpledialog.askstring(
+            "Изменить метку", "Название копии", initialvalue=metadata.get("label", ""), parent=self.window,
+        )
+        if label is not None:
+            self.update_metadata(version, {**metadata, "label": label.strip()})
+
+    def toggle_pin(self) -> None:
+        selected = self.tree.selection()
+        if len(selected) == 1:
+            version, metadata = self.versions[selected[0]]
+            self.update_metadata(version, {**metadata, "pinned": not metadata.get("pinned")})
+
+    def update_metadata(self, version: Path, metadata: dict) -> None:
+        try:
+            save_version_metadata(version, metadata)
+            self.refresh()
+        except OSError as error:
+            messagebox.showerror("Не удалось обновить копию", str(error))
+
+    def compare(self) -> None:
+        selected = self.tree.selection()
+        if self.source is None or self.profile.base != SDV_BASE or len(selected) != 2:
+            return
+        entries = sorted((self.versions[item] for item in selected), key=lambda entry: entry[1]["created"])
+        lines = []
+        amounts = []
+        try:
+            for heading, (version, metadata) in zip(("Раньше", "Позже"), entries):
+                money, playtime = farm_stats(version, self.source.name)
+                amounts.append(money)
+                label = metadata.get("label") or metadata["day"]
+                lines.extend((
+                    f"{heading} · {label}",
+                    f"Игровой день: {metadata['day']}",
+                    f"Деньги: {format_gold(money) if money is not None else 'нет данных'}",
+                    f"Наиграно: {format_playtime(playtime) if playtime is not None else 'нет данных'}",
+                    "",
+                ))
+        except (OSError, ET.ParseError) as error:
+            messagebox.showerror("Не удалось прочитать копию", str(error))
+            return
+        earlier, later = amounts
+        if earlier is not None and later is not None:
+            delta = later - earlier
+            sign = "+" if delta > 0 else "−" if delta < 0 else ""
+            lines.append(f"Изменение денег: {sign}{format_gold(abs(delta))}")
+        messagebox.showinfo("Сравнение копий", "\n".join(lines), parent=self.window)
+
     def rollback(self) -> None:
         selected = self.tree.selection()
-        if not self.source or not selected:
+        if not self.source or len(selected) != 1:
             return
-        version, metadata = self.versions[int(selected[0])]
+        version, metadata = self.versions[selected[0]]
         if not messagebox.askokcancel(
             "Восстановить сейв",
             f"{version.name}\n\nЗакрой игру и дождись завершения Steam Cloud. "
@@ -390,7 +508,7 @@ class App:
             restore(self.profile, self.source, version, metadata)
             self.archived = self.observed = files_at(self.source)
             self.refresh()
-            self.tree.selection_set("0")
+            self.tree.selection_set(next(iter(self.versions)))
             self.status.set("Версия восстановлена. Копия прошлого состояния помечена «Перед откатом».")
         except (OSError, ValueError, ET.ParseError) as error:
             messagebox.showerror("Ошибка восстановления", str(error))

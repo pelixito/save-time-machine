@@ -321,6 +321,8 @@ class App:
         self.status.set("Слежу за выбранной папкой." if self.source else "Сейвы не найдены. Укажи папку вручную или сохранись в игре.")
 
     def refresh(self) -> None:
+        columns = ("day", "created", "reason") if self.profile.base == SDV_BASE else ("created", "reason")
+        self.tree.configure(displaycolumns=columns)
         selected = self.tree.selection()
         self.tree.delete(*self.tree.get_children())
         self.versions = versions_at(archive_for(self.profile, self.source)) if self.source else []

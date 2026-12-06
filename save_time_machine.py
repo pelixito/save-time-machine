@@ -18,6 +18,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from farm_editor import FarmEditor
+from silksong_editor import SLOTS, SilksongEditor
 
 SEASONS = {"spring": "Весна", "summer": "Лето", "fall": "Осень", "winter": "Зима"}
 ARCHIVE = Path(os.environ["LOCALAPPDATA"]) / "SaveTimeMachine" / "Archive"
@@ -192,12 +193,17 @@ def snapshot(profile: Profile, source: Path, expected: dict, reason: str, label:
 
 def create_edited_version(
     profile: Profile, source: Path, original: Path, metadata: dict, changes: dict[str, int],
+    slot: str | None = None,
 ) -> Path:
-    if profile.base != SDV_BASE or not changes:
-        raise ValueError("Выбери изменения для копии Stardew Valley.")
+    if not changes:
+        raise ValueError("Выбери изменения для копии.")
+    if profile.base == SILK_BASE and slot not in SLOTS:
+        raise ValueError("Выбери слот Silksong.")
+    if profile.base == SDV_BASE and slot is not None:
+        raise ValueError("У сохранения Stardew Valley нет слота Silksong.")
     archive = archive_for(profile, source)
     if original.parent != archive:
-        raise ValueError("Копия принадлежит другой ферме.")
+        raise ValueError("Копия принадлежит другому профилю.")
     original_data = original / "files"
     with tempfile.TemporaryDirectory(prefix=".edit-", dir=archive, ignore_cleanup_errors=True) as temp:
         staging = Path(temp) / "version"
@@ -206,7 +212,7 @@ def create_edited_version(
         copy_files(original_data, data, files_at(original_data))
         if fingerprint(data, files_at(data)) != metadata["sha256"]:
             raise ValueError("Контрольная сумма исходной копии не совпадает.")
-        editor = FarmEditor(data, source.name)
+        editor = FarmEditor(data, source.name) if slot is None else SilksongEditor(data, slot)
         if changes.keys() - editor.fields.keys():
             raise ValueError("В копии нет выбранного поля.")
         if all(editor.fields[key].original == amount for key, amount in changes.items()):
@@ -214,15 +220,20 @@ def create_edited_version(
         editor.write(data, changes)
         day = profile.folder_label(data, source.name)
         now = datetime.now().astimezone()
-        version = archive / f"{day} [{now:%Y-%m-%d_%H-%M-%S-%f}]"
-        save_version_metadata(staging, {
+        timestamp = now.strftime("%Y-%m-%d_%H-%M-%S-%f")
+        version = archive / (f"{day} [{timestamp}]" if day else timestamp)
+        edited_metadata = {
             "created": now.isoformat(),
             "day": day,
             "sha256": fingerprint(data, files_at(data)),
             "reason": "Редактор",
             "label": "Изменено вручную",
             "edited_from": original.name,
-        })
+        }
+        if slot is not None:
+            edited_metadata["silksong_slot"] = slot
+            edited_metadata["label"] = f"Изменено вручную · слот {slot}"
+        save_version_metadata(staging, edited_metadata)
         staging.rename(version)
     return version
 
@@ -271,8 +282,17 @@ def restore(profile: Profile, source: Path, version: Path, metadata: dict) -> No
     if not archived_files or fingerprint(data, archived_files) != metadata["sha256"]:
         raise ValueError("Архив повреждён. Текущий сейв остался на месте.")
 
+    slot = metadata.get("silksong_slot") if profile.base == SILK_BASE else None
+    slot_file = None
+    if slot is not None:
+        slot_file = SLOTS.get(slot)
+        if slot_file not in archived_files or not (source / slot_file).is_file():
+            raise ValueError("Для восстановления нужен существующий слот Silksong.")
     previous = files_at(source)
     recovery = snapshot(profile, source, previous, "Перед откатом")
+    if slot_file:
+        recovery_metadata = json.loads((recovery / "version.json").read_text(encoding="utf-8"))
+        save_version_metadata(recovery, {**recovery_metadata, "silksong_slot": slot, "label": f"Слот {slot}"})
     staging = Path(tempfile.mkdtemp(prefix=".save-time-machine-", dir=source.parent))
     old = staging / "original"
     keep_staging = False
@@ -282,11 +302,14 @@ def restore(profile: Profile, source: Path, version: Path, metadata: dict) -> No
         if fingerprint(replacement, files_at(replacement)) != metadata["sha256"]:
             raise OSError("Не удалось проверить подготовленную копию.")
         cloud_metadata = source / "steam_autocloud.vdf"
-        if cloud_metadata.is_file():
+        if not slot_file and cloud_metadata.is_file():
             plain_entry(cloud_metadata)
             shutil.copy2(cloud_metadata, replacement / cloud_metadata.name)
         if game_running(profile) or files_at(source) != previous:
             raise ValueError("Игра или синхронизация изменила сейв. Повтори после её завершения.")
+        if slot_file:
+            (replacement / slot_file).replace(source / slot_file)
+            return
         source.rename(old)
         try:
             replacement.rename(source)
@@ -471,11 +494,9 @@ class App:
         self.tree.configure(displaycolumns=columns)
         if is_farm:
             self.compare_button.pack(side="left")
-            self.edit_button.pack(side="right", padx=(0, 8))
             self.compare_hint.pack(anchor="w", pady=(3, 0), before=self.status_separator)
         else:
             self.compare_button.pack_forget()
-            self.edit_button.pack_forget()
             self.compare_hint.pack_forget()
         selected = self.tree.selection()
         self.tree.delete(*self.tree.get_children())
@@ -513,7 +534,7 @@ class App:
         pinned = single and self.versions[selected[0]][1].get("pinned")
         self.pin_button.configure(text="Открепить" if pinned else "Закрепить")
         self.compare_button.configure(state="normal" if len(selected) == 2 and self.profile.base == SDV_BASE else "disabled")
-        self.edit_button.configure(state="normal" if single and self.profile.base == SDV_BASE else "disabled")
+        self.edit_button.configure(state="normal" if single else "disabled")
 
     def poll(self) -> None:
         try:
@@ -615,12 +636,32 @@ class App:
 
     def edit_copy(self) -> None:
         selected = self.tree.selection()
-        if self.source is None or self.profile.base != SDV_BASE or len(selected) != 1:
+        if self.source is None or len(selected) != 1:
             return
         profile, source = self.profile, self.source
         version, metadata = self.versions[selected[0]]
+        slot = None
         try:
-            fields = FarmEditor(version / "files", source.name).fields
+            data = version / "files"
+            if profile.base == SDV_BASE:
+                fields = FarmEditor(data, source.name).fields
+            else:
+                slots = [number for number, name in SLOTS.items() if (data / name).is_file()]
+                if not slots:
+                    raise ValueError("В этой копии нет слотов Silksong.")
+                default = metadata.get("silksong_slot")
+                if default not in slots:
+                    default = slots[0]
+                chosen = simpledialog.askinteger(
+                    "Выбрать слот Silksong", f"Доступные слоты: {', '.join(slots)}",
+                    parent=self.window, initialvalue=int(default), minvalue=1, maxvalue=4,
+                )
+                if chosen is None:
+                    return
+                slot = str(chosen)
+                if slot not in slots:
+                    raise ValueError("В этой копии нет выбранного слота.")
+                fields = SilksongEditor(data, slot).fields
             if not fields:
                 raise ValueError("В этой копии нет поддерживаемых ресурсов для редактирования.")
         except (OSError, ValueError, ExpatError) as error:
@@ -629,13 +670,14 @@ class App:
         options = {key: (field.label, field.original, field.minimum, field.maximum) for key, field in fields.items()}
         del fields
         dialog = tk.Toplevel(self.window)
-        dialog.title("Редактор копии Stardew Valley")
+        dialog.title(f"Редактор копии · {profile.title}" + (f" · Слот {slot}" if slot else ""))
         dialog.transient(self.window)
         dialog.geometry("570x475")
         dialog.minsize(480, 380)
         panel = ttk.Frame(dialog, padding=18)
         panel.pack(fill="both", expand=True)
-        ttk.Label(panel, text=metadata.get("label") or metadata["day"] or "Копия фермы", wraplength=480).pack(anchor="w")
+        title = metadata.get("label") or metadata["day"] or version.name
+        ttk.Label(panel, text=title, wraplength=480).pack(anchor="w")
         ttk.Label(panel, text="Выбери ресурс, чтобы изменить количество.", style="Muted.TLabel").pack(anchor="w", pady=(3, 10))
         table = ttk.Frame(panel)
         table.pack(fill="both", expand=True)
@@ -673,7 +715,7 @@ class App:
 
         def save_edit() -> None:
             try:
-                edited = create_edited_version(profile, source, version, metadata, changes)
+                edited = create_edited_version(profile, source, version, metadata, changes, slot)
             except (OSError, ValueError, ET.ParseError, ExpatError) as error:
                 messagebox.showerror("Не удалось сохранить копию", str(error), parent=dialog)
                 return
@@ -701,9 +743,11 @@ class App:
         if not self.source or len(selected) != 1:
             return
         version, metadata = self.versions[selected[0]]
+        slot = metadata.get("silksong_slot")
+        scope = f"\nБудет восстановлен слот {slot}." if slot else ""
         if not messagebox.askokcancel(
             "Восстановить сейв",
-            f"{version.name}\n\nЗакрой игру и дождись завершения Steam Cloud. "
+            f"{version.name}{scope}\n\nЗакрой игру и дождись завершения Steam Cloud. "
             "Для пробного отката можно временно выключить облако для этой игры.\n\n"
             "Перед заменой текущая версия попадёт в архив.",
         ):

@@ -20,6 +20,15 @@ SEASONS = {"spring": "Весна", "summer": "Лето", "fall": "Осень", "
 ARCHIVE = Path(os.environ["LOCALAPPDATA"]) / "SaveTimeMachine" / "Archive"
 SDV_BASE = Path(os.environ["APPDATA"]) / "StardewValley" / "Saves"
 SILK_BASE = Path.home() / "AppData/LocalLow/Team Cherry/Hollow Knight Silksong"
+BACKGROUND = "#10151D"
+PANEL = "#171F2A"
+CONTROL = "#202C3A"
+TEXT = "#EEF3FA"
+MUTED = "#A6B7CC"
+ACCENTS = {
+    True: ("#B9E790", "#CFF3B1", "#334837"),
+    False: ("#9FCBFF", "#C1DFFF", "#2B4563"),
+}
 
 
 @dataclass(frozen=True)
@@ -264,64 +273,116 @@ class App:
         self.game = tk.StringVar(value=PROFILES[0].title)
         self.selection = tk.StringVar()
         self.status = tk.StringVar()
+        self.profile_title = tk.StringVar()
+        self.version_count = tk.StringVar()
         self.auto = tk.BooleanVar(value=True)
         window.title("Машина времени для сейвов")
-        window.geometry("810x530")
-        window.minsize(650, 400)
-        window.configure(background="#14241e")
+        window.geometry("1060x655")
+        window.minsize(900, 520)
+        window.configure(background=BACKGROUND)
+        self.style = ttk.Style(window)
+        self.style.theme_use("clam")
+        self.configure_styles()
 
-        content = ttk.Frame(window, padding=22)
-        content.pack(fill="both", expand=True)
-        ttk.Label(content, text="Машина времени для сейвов", font=("Segoe UI", 22, "bold")).pack(anchor="w")
-        ttk.Label(content, text="Выбери ферму или профиль игры, чтобы увидеть историю.").pack(anchor="w", pady=(1, 16))
-        bar = ttk.Frame(content)
-        bar.pack(fill="x")
-        game = ttk.Combobox(bar, textvariable=self.game, values=[p.title for p in PROFILES], state="readonly", width=25)
-        game.pack(side="left")
+        sidebar = ttk.Frame(window, style="Panel.TFrame", padding=(22, 26))
+        sidebar.pack(side="left", fill="y")
+        ttk.Label(sidebar, text="Машина времени\nдля сейвов", style="Brand.TLabel").pack(anchor="w", pady=(0, 30))
+        ttk.Label(sidebar, text="Игра", style="Field.TLabel").pack(anchor="w", pady=(0, 5))
+        game = ttk.Combobox(sidebar, textvariable=self.game, values=[p.title for p in PROFILES], state="readonly", width=23)
+        game.pack(fill="x")
         game.bind("<<ComboboxSelected>>", self.scan)
-        self.selector = ttk.Combobox(bar, textvariable=self.selection, state="readonly", width=25)
-        self.selector.pack(side="left", padx=8, fill="x", expand=True)
+        ttk.Label(sidebar, textvariable=self.profile_title, style="Field.TLabel").pack(anchor="w", pady=(18, 5))
+        self.selector = ttk.Combobox(sidebar, textvariable=self.selection, state="readonly", width=23)
+        self.selector.pack(fill="x")
         self.selector.bind("<<ComboboxSelected>>", self.select)
-        ttk.Button(bar, text="Найти сейвы", command=self.scan).pack(side="left")
-        ttk.Button(bar, text="Выбрать папку…", command=self.browse).pack(side="left", padx=(8, 0))
+        ttk.Button(sidebar, text="Найти сейвы", command=self.scan).pack(fill="x", pady=(10, 4))
+        ttk.Button(sidebar, text="Выбрать папку…", command=self.browse).pack(fill="x")
+        ttk.Checkbutton(sidebar, text="Автокопии", variable=self.auto).pack(anchor="w", pady=(22, 3))
+        ttk.Label(sidebar, text="Пока открыто приложение", style="Field.TLabel").pack(anchor="w")
+        self.open_button = ttk.Button(sidebar, text="Открыть архив", command=self.open_archive)
+        self.open_button.pack(side="bottom", fill="x")
 
-        ttk.Checkbutton(content, text="Автокопии, пока открыто приложение", variable=self.auto).pack(anchor="w", pady=12)
-        table = ttk.Frame(content)
+        content = ttk.Frame(window, padding=(28, 26, 28, 20))
+        content.pack(fill="both", expand=True)
+        header = ttk.Frame(content)
+        header.pack(fill="x", pady=(0, 18))
+        ttk.Label(header, text="История сохранений", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(header, textvariable=self.version_count, style="Muted.TLabel").pack(side="left", pady=(8, 0))
+        self.copy_button = ttk.Button(header, text="＋  Сделать копию…", style="Accent.TButton", command=self.manual)
+        self.copy_button.pack(side="right")
+        table = ttk.Frame(content, style="Panel.TFrame")
         table.pack(fill="both", expand=True)
-        self.tree = ttk.Treeview(table, columns=("label", "day", "created", "reason"), show="headings", selectmode="extended")
+        self.tree = ttk.Treeview(
+            table, columns=("label", "day", "created", "reason"),
+            show="headings", selectmode="extended", height=5,
+        )
         for key, title, width in (
-            ("label", "Метка", 185), ("day", "Игровой день", 190),
-            ("created", "Дата и время копии", 155), ("reason", "Как создана", 115),
+            ("label", "Метка", 133), ("day", "Игровой день", 158),
+            ("created", "Дата и время", 138), ("reason", "Как создана", 112),
         ):
             self.tree.heading(key, text=title)
-            self.tree.column(key, width=width)
+            self.tree.column(key, width=width, minwidth=width, anchor="w")
         scroll = ttk.Scrollbar(table, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=scroll.set)
         self.tree.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
+        self.empty_state = ttk.Label(table, style="Field.TLabel", justify="center")
         self.tree.bind("<<TreeviewSelect>>", lambda _: self.update_buttons())
 
         actions = ttk.Frame(content)
-        actions.pack(fill="x", pady=12)
-        self.copy_button = ttk.Button(actions, text="Сделать копию…", command=self.manual)
-        self.copy_button.pack(side="left")
-        self.restore_button = ttk.Button(actions, text="Восстановить версию", command=self.rollback)
-        self.restore_button.pack(side="left", padx=8)
-        self.open_button = ttk.Button(actions, text="Открыть архив", command=self.open_archive)
-        self.open_button.pack(side="right")
-        history_actions = ttk.Frame(content)
-        history_actions.pack(fill="x", pady=(0, 12))
-        self.label_button = ttk.Button(history_actions, text="Изменить метку…", command=self.edit_label)
+        actions.pack(fill="x", pady=(12, 4))
+        self.restore_button = ttk.Button(actions, text="Восстановить", command=self.rollback)
+        self.restore_button.pack(side="right")
+        self.label_button = ttk.Button(actions, text="Изменить метку…", command=self.edit_label)
         self.label_button.pack(side="left")
-        self.pin_button = ttk.Button(history_actions, text="Закрепить", command=self.toggle_pin)
+        self.pin_button = ttk.Button(actions, text="Закрепить", command=self.toggle_pin)
         self.pin_button.pack(side="left", padx=8)
-        self.compare_button = ttk.Button(history_actions, text="Сравнить две копии", command=self.compare)
+        self.compare_button = ttk.Button(actions, text="Сравнить две копии", command=self.compare)
         self.compare_button.pack(side="left")
-        self.compare_hint = ttk.Label(history_actions, text="Выбери две строки через Ctrl")
-        self.compare_hint.pack(side="left", padx=8)
-        ttk.Label(content, textvariable=self.status, wraplength=670).pack(anchor="w")
+        self.compare_hint = ttk.Label(content, text="Для сравнения выбери две строки через Ctrl", style="Muted.TLabel")
+        self.compare_hint.pack(anchor="w", pady=(3, 0))
+        self.status_separator = ttk.Separator(content)
+        self.status_separator.pack(fill="x", pady=(12, 9))
+        ttk.Label(content, textvariable=self.status, style="Muted.TLabel", wraplength=565).pack(anchor="w")
         self.scan()
         window.after(1500, self.poll)
+
+    def configure_styles(self) -> None:
+        style = self.style
+        style.configure(".", font=("Segoe UI", 10), background=BACKGROUND, foreground=TEXT, bordercolor=CONTROL)
+        style.configure("Panel.TFrame", background=PANEL)
+        style.configure("Title.TLabel", font=("Segoe UI", 26, "bold"))
+        style.configure("Brand.TLabel", background=PANEL, font=("Segoe UI", 18, "bold"))
+        style.configure("Muted.TLabel", foreground=MUTED)
+        style.configure("Field.TLabel", background=PANEL, foreground=MUTED)
+        style.configure("TButton", background=CONTROL, foreground=TEXT, padding=(11, 8), focusthickness=2)
+        style.map("TButton", background=[("disabled", PANEL), ("active", "#324359")],
+                  foreground=[("disabled", "#7D8AA0")])
+        style.configure("Accent.TButton", padding=(15, 9), font=("Segoe UI", 10, "bold"))
+        style.configure("TCheckbutton", background=PANEL, indicatorbackground=CONTROL, indicatorforeground=TEXT)
+        style.map("TCheckbutton", background=[("active", PANEL)])
+        style.configure("TCombobox", padding=6, arrowsize=13, arrowcolor=TEXT, fieldbackground=CONTROL)
+        style.map("TCombobox", fieldbackground=[("readonly", CONTROL)], foreground=[("readonly", TEXT)],
+                  selectbackground=[("readonly", CONTROL)], selectforeground=[("readonly", TEXT)])
+        self.window.option_add("*TCombobox*Listbox.background", CONTROL)
+        self.window.option_add("*TCombobox*Listbox.foreground", TEXT)
+        self.window.option_add("*TCombobox*Listbox.selectBackground", "#324359")
+        style.configure("Treeview", background=PANEL, fieldbackground=PANEL, rowheight=39)
+        style.configure("Treeview.Heading", background=CONTROL, foreground=MUTED, padding=(9, 8),
+                        font=("Segoe UI", 10, "bold"))
+        style.map("Treeview.Heading", background=[("active", CONTROL)])
+        style.configure("Vertical.TScrollbar", background=CONTROL, troughcolor=PANEL, arrowcolor=MUTED)
+
+    def apply_accent(self, is_farm: bool) -> str:
+        accent, hover, selection = ACCENTS[is_farm]
+        self.style.configure("Accent.TButton", background=accent, foreground=BACKGROUND)
+        self.style.map("Accent.TButton",
+                       background=[("disabled", CONTROL), ("active", hover), ("!disabled", accent)],
+                       foreground=[("disabled", "#7D8AA0"), ("!disabled", BACKGROUND)])
+        self.style.map("Treeview", background=[("selected", selection)], foreground=[("selected", TEXT)])
+        self.style.map("TCheckbutton", indicatorbackground=[("selected", accent)],
+                       indicatorforeground=[("selected", BACKGROUND)])
+        return accent
 
     @property
     def profile(self) -> Profile:
@@ -362,11 +423,13 @@ class App:
 
     def refresh(self) -> None:
         is_farm = self.profile.base == SDV_BASE
+        accent = self.apply_accent(is_farm)
+        self.profile_title.set("Ферма" if is_farm else "Профиль")
         columns = ("label", "day", "created", "reason") if is_farm else ("label", "created", "reason")
         self.tree.configure(displaycolumns=columns)
         if is_farm:
             self.compare_button.pack(side="left")
-            self.compare_hint.pack(side="left", padx=8)
+            self.compare_hint.pack(anchor="w", pady=(3, 0), before=self.status_separator)
         else:
             self.compare_button.pack_forget()
             self.compare_hint.pack_forget()
@@ -374,12 +437,25 @@ class App:
         self.tree.delete(*self.tree.get_children())
         entries = versions_at(archive_for(self.profile, self.source)) if self.source else []
         self.versions = {path.name: (path, metadata) for path, metadata in entries}
-        for path, metadata in sorted(entries, key=lambda entry: bool(entry[1].get("pinned")), reverse=True):
+        self.version_count.set(f"Версий в архиве: {len(entries)}")
+        self.tree.tag_configure("alternate", background="#1B2531")
+        self.tree.tag_configure("pinned", foreground=accent)
+        ordered = sorted(entries, key=lambda entry: bool(entry[1].get("pinned")), reverse=True)
+        for index, (path, metadata) in enumerate(ordered):
             created = datetime.fromisoformat(metadata["created"]).astimezone().strftime("%d.%m.%Y %H:%M:%S")
             label = metadata.get("label") or "—"
             if metadata.get("pinned"):
                 label = f"★ {label}"
-            self.tree.insert("", "end", iid=path.name, values=(label, metadata["day"], created, metadata["reason"]))
+            tags = ("alternate",) if index % 2 else ()
+            if metadata.get("pinned"):
+                tags += ("pinned",)
+            self.tree.insert("", "end", iid=path.name, tags=tags,
+                             values=(label, metadata["day"], created, metadata["reason"]))
+        if entries:
+            self.empty_state.place_forget()
+        else:
+            self.empty_state.configure(text="Здесь появятся копии сохранений." if self.source else "Выбери папку с сохранениями.")
+            self.empty_state.place(relx=0.5, rely=0.5, anchor="center")
         self.tree.selection_set(*(item for item in selected if item in self.versions))
         self.update_buttons()
 

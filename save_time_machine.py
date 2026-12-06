@@ -11,10 +11,13 @@ import stat
 import tempfile
 import tkinter as tk
 import xml.etree.ElementTree as ET
+from xml.parsers.expat import ExpatError
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
+
+from farm_editor import FarmEditor
 
 SEASONS = {"spring": "Весна", "summer": "Лето", "fall": "Осень", "winter": "Зима"}
 ARCHIVE = Path(os.environ["LOCALAPPDATA"]) / "SaveTimeMachine" / "Archive"
@@ -187,6 +190,43 @@ def snapshot(profile: Profile, source: Path, expected: dict, reason: str, label:
     return version
 
 
+def create_edited_version(
+    profile: Profile, source: Path, original: Path, metadata: dict, changes: dict[str, int],
+) -> Path:
+    if profile.base != SDV_BASE or not changes:
+        raise ValueError("Выбери изменения для копии Stardew Valley.")
+    archive = archive_for(profile, source)
+    if original.parent != archive:
+        raise ValueError("Копия принадлежит другой ферме.")
+    original_data = original / "files"
+    with tempfile.TemporaryDirectory(prefix=".edit-", dir=archive, ignore_cleanup_errors=True) as temp:
+        staging = Path(temp) / "version"
+        staging.mkdir()
+        data = staging / "files"
+        copy_files(original_data, data, files_at(original_data))
+        if fingerprint(data, files_at(data)) != metadata["sha256"]:
+            raise ValueError("Контрольная сумма исходной копии не совпадает.")
+        editor = FarmEditor(data, source.name)
+        if changes.keys() - editor.fields.keys():
+            raise ValueError("В копии нет выбранного поля.")
+        if all(editor.fields[key].original == amount for key, amount in changes.items()):
+            raise ValueError("Значения не изменились.")
+        editor.write(data, changes)
+        day = profile.folder_label(data, source.name)
+        now = datetime.now().astimezone()
+        version = archive / f"{day} [{now:%Y-%m-%d_%H-%M-%S-%f}]"
+        save_version_metadata(staging, {
+            "created": now.isoformat(),
+            "day": day,
+            "sha256": fingerprint(data, files_at(data)),
+            "reason": "Редактор",
+            "label": "Изменено вручную",
+            "edited_from": original.name,
+        })
+        staging.rename(version)
+    return version
+
+
 def game_running(profile: Profile) -> bool:
     class ProcessEntry(ctypes.Structure):
         _fields_ = [
@@ -339,6 +379,8 @@ class App:
         self.pin_button.pack(side="left", padx=8)
         self.compare_button = ttk.Button(actions, text="Сравнить две копии", command=self.compare)
         self.compare_button.pack(side="left")
+        self.edit_button = ttk.Button(header, text="Редактировать копию", command=self.edit_copy)
+        self.edit_button.pack(side="right", padx=(0, 8))
         self.compare_hint = ttk.Label(content, text="Для сравнения выбери две строки через Ctrl", style="Muted.TLabel")
         self.compare_hint.pack(anchor="w", pady=(3, 0))
         self.status_separator = ttk.Separator(content)
@@ -429,9 +471,11 @@ class App:
         self.tree.configure(displaycolumns=columns)
         if is_farm:
             self.compare_button.pack(side="left")
+            self.edit_button.pack(side="right", padx=(0, 8))
             self.compare_hint.pack(anchor="w", pady=(3, 0), before=self.status_separator)
         else:
             self.compare_button.pack_forget()
+            self.edit_button.pack_forget()
             self.compare_hint.pack_forget()
         selected = self.tree.selection()
         self.tree.delete(*self.tree.get_children())
@@ -469,6 +513,7 @@ class App:
         pinned = single and self.versions[selected[0]][1].get("pinned")
         self.pin_button.configure(text="Открепить" if pinned else "Закрепить")
         self.compare_button.configure(state="normal" if len(selected) == 2 and self.profile.base == SDV_BASE else "disabled")
+        self.edit_button.configure(state="normal" if single and self.profile.base == SDV_BASE else "disabled")
 
     def poll(self) -> None:
         try:
@@ -490,7 +535,7 @@ class App:
         current_hash = fingerprint(self.source, current)
         if files_at(self.source) != current:
             raise OSError("Сейв меняется, попробуй через несколько секунд.")
-        latest = next(iter(self.versions.values()), None)
+        latest = next((entry for entry in self.versions.values() if not entry[1].get("edited_from")), None)
         if latest and current_hash == latest[1]["sha256"]:
             if label:
                 path, metadata = latest
@@ -567,6 +612,89 @@ class App:
             sign = "+" if delta > 0 else "−" if delta < 0 else ""
             lines.append(f"Изменение денег: {sign}{format_gold(abs(delta))}")
         messagebox.showinfo("Сравнение копий", "\n".join(lines), parent=self.window)
+
+    def edit_copy(self) -> None:
+        selected = self.tree.selection()
+        if self.source is None or self.profile.base != SDV_BASE or len(selected) != 1:
+            return
+        profile, source = self.profile, self.source
+        version, metadata = self.versions[selected[0]]
+        try:
+            fields = FarmEditor(version / "files", source.name).fields
+            if not fields:
+                raise ValueError("В этой копии нет поддерживаемых ресурсов для редактирования.")
+        except (OSError, ValueError, ExpatError) as error:
+            messagebox.showerror("Не удалось открыть редактор", str(error), parent=self.window)
+            return
+        options = {key: (field.label, field.original, field.minimum, field.maximum) for key, field in fields.items()}
+        del fields
+        dialog = tk.Toplevel(self.window)
+        dialog.title("Редактор копии Stardew Valley")
+        dialog.transient(self.window)
+        dialog.geometry("570x475")
+        dialog.minsize(480, 380)
+        panel = ttk.Frame(dialog, padding=18)
+        panel.pack(fill="both", expand=True)
+        ttk.Label(panel, text=metadata.get("label") or metadata["day"] or "Копия фермы", wraplength=480).pack(anchor="w")
+        ttk.Label(panel, text="Выбери ресурс, чтобы изменить количество.", style="Muted.TLabel").pack(anchor="w", pady=(3, 10))
+        table = ttk.Frame(panel)
+        table.pack(fill="both", expand=True)
+        tree = ttk.Treeview(table, columns=("resource", "original", "new"), show="headings", selectmode="browse", height=5)
+        for key, title, width in (("resource", "Ресурс / слот", 220), ("original", "Было", 100), ("new", "Станет", 100)):
+            tree.heading(key, text=title)
+            tree.column(key, width=width, minwidth=75)
+        scrollbar = ttk.Scrollbar(table, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scrollbar.set)
+        tree.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+        for key, (label, amount, _, _) in options.items():
+            tree.insert("", "end", iid=key, values=(label, amount, amount))
+
+        changes: dict[str, int] = {}
+
+        def change_amount(_event=None) -> None:
+            current = tree.selection()
+            if not current:
+                return
+            key = current[0]
+            label, original, minimum, maximum = options[key]
+            amount = simpledialog.askinteger(
+                "Изменить количество", label, parent=dialog,
+                initialvalue=changes.get(key, original), minvalue=minimum, maxvalue=maximum,
+            )
+            if amount is None:
+                return
+            if amount == original:
+                changes.pop(key, None)
+            else:
+                changes[key] = amount
+            tree.set(key, "new", amount)
+            save_button.configure(state="normal" if changes else "disabled")
+
+        def save_edit() -> None:
+            try:
+                edited = create_edited_version(profile, source, version, metadata, changes)
+            except (OSError, ValueError, ET.ParseError, ExpatError) as error:
+                messagebox.showerror("Не удалось сохранить копию", str(error), parent=dialog)
+                return
+            dialog.destroy()
+            self.refresh()
+            self.tree.selection_set(edited.name)
+            self.tree.see(edited.name)
+            self.status.set("Изменённая копия в архиве. Примени её кнопкой «Восстановить».")
+
+        footer = ttk.Frame(panel)
+        footer.pack(fill="x", pady=(12, 0))
+        ttk.Button(footer, text="Изменить количество…", command=change_amount).pack(side="left")
+        save_button = ttk.Button(footer, text="Сохранить новую копию", style="Accent.TButton", state="disabled", command=save_edit)
+        save_button.pack(side="right")
+        tree.bind("<Double-1>", change_amount)
+        tree.bind("<Return>", change_amount)
+        tree.selection_set(next(iter(options)))
+        tree.focus(next(iter(options)))
+        dialog.wait_visibility()
+        dialog.grab_set()
+        tree.focus_set()
 
     def rollback(self) -> None:
         selected = self.tree.selection()
